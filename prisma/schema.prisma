@@ -1,0 +1,167 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum AdminRole {
+  ADMIN
+  REVIEWER
+}
+
+enum ContentType {
+  TEXT
+  IMAGE
+  TEXT_AND_IMAGE
+}
+
+enum ItemStatus {
+  PENDING
+  PROCESSING
+  ALLOWED
+  FLAGGED
+  BLOCKED
+  FAILED
+}
+
+enum DecisionSource {
+  RULE
+  LLM
+  FALLBACK
+  HUMAN
+}
+
+enum FailMode {
+  REVIEW
+  FAIL_OPEN
+  FAIL_CLOSED
+}
+
+enum ReviewStatus {
+  OPEN
+  APPROVED
+  REJECTED
+}
+
+enum DeliveryStatus {
+  PENDING
+  DELIVERED
+  FAILED
+}
+
+/// A client product integrating the moderation API. Authenticated by API key;
+/// only the SHA-256 hash of the key is stored.
+model Tenant {
+  id            String           @id @default(uuid())
+  name          String
+  apiKeyHash    String           @unique
+  apiKeyPrefix  String
+  webhookUrl    String?
+  webhookSecret String?
+  isActive      Boolean          @default(true)
+  createdAt     DateTime         @default(now())
+  updatedAt     DateTime         @updatedAt
+  policy        Policy?
+  items         ModerationItem[]
+}
+
+/// Per-tenant moderation policy: thresholds, enabled categories, blocklist
+/// and what to do when the LLM is unavailable.
+model Policy {
+  id             String   @id @default(uuid())
+  tenantId       String   @unique
+  tenant         Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  flagThreshold  Float    @default(0.5)
+  blockThreshold Float    @default(0.85)
+  categories     Json     @default("[\"spam\",\"harassment\",\"hate\",\"sexual\",\"violence\",\"scam\"]")
+  blocklist      Json     @default("[]")
+  failMode       FailMode @default(REVIEW)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+}
+
+model ModerationItem {
+  id          String          @id @default(uuid())
+  tenantId    String
+  tenant      Tenant          @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  externalId  String?
+  contentType ContentType
+  text        String?
+  imageUrl    String?
+  metadata    Json?
+  status      ItemStatus      @default(PENDING)
+  decision    ItemStatus?
+  confidence  Float?
+  categories  Json?
+  reasons     Json?
+  source      DecisionSource?
+  createdAt   DateTime        @default(now())
+  updatedAt   DateTime        @updatedAt
+  decidedAt   DateTime?
+  audits      DecisionAudit[]
+  reviewTask  ReviewTask?
+  deliveries  WebhookDelivery[]
+
+  @@index([tenantId, status, createdAt])
+  @@index([tenantId, externalId])
+}
+
+/// Append-only audit trail: one row per pipeline stage per item, so every
+/// decision can be explained later (rule hits, model, latency, cost).
+model DecisionAudit {
+  id              String         @id @default(uuid())
+  itemId          String
+  item            ModerationItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  stage           String
+  outcome         String
+  ruleHits        Json?
+  model           String?
+  latencyMs       Int?
+  costEstimateUsd Float?
+  detail          Json?
+  createdAt       DateTime       @default(now())
+
+  @@index([itemId, createdAt])
+}
+
+model ReviewTask {
+  id         String         @id @default(uuid())
+  itemId     String         @unique
+  item       ModerationItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  status     ReviewStatus   @default(OPEN)
+  reviewerId String?
+  reviewer   AdminUser?     @relation(fields: [reviewerId], references: [id])
+  notes      String?
+  createdAt  DateTime       @default(now())
+  decidedAt  DateTime?
+
+  @@index([status, createdAt])
+}
+
+model AdminUser {
+  id           String       @id @default(uuid())
+  email        String       @unique
+  passwordHash String
+  role         AdminRole    @default(REVIEWER)
+  createdAt    DateTime     @default(now())
+  reviews      ReviewTask[]
+}
+
+model WebhookDelivery {
+  id          String         @id @default(uuid())
+  itemId      String
+  item        ModerationItem @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  url         String
+  payload     Json
+  status      DeliveryStatus @default(PENDING)
+  attempts    Int            @default(0)
+  lastError   String?
+  nextRetryAt DateTime?
+  createdAt   DateTime       @default(now())
+  deliveredAt DateTime?
+
+  @@index([status, nextRetryAt])
+}
